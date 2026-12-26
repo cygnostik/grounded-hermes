@@ -12,6 +12,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "skills" / "ground-news" / "scripts"
 CLI = SCRIPTS / "ground_news.py"
+_IO_MESSAGES = {
+    "local_io": "Hermes could not open the shared Ground News cache.",
+    "network": "Hermes could not reach Ground News.",
+    "timeout": "The Ground News request timed out.",
+}
 
 # The CLI is standalone. Load its cache module privately, without adjusting
 # the gateway's import path or creating a second cache.
@@ -27,6 +32,12 @@ def fail(operation, kind, message):
         "schema_version": 1, "command": operation, "reads": [],
         "error": {"kind": kind, "message": message},
     }
+
+
+def _hide_os_details(error):
+    # The standalone CLI can include local paths in OS and connection errors.
+    if isinstance(error, dict) and isinstance(error.get("kind"), str) and error["kind"] in _IO_MESSAGES:
+        error["message"] = _IO_MESSAGES[error["kind"]]
 
 
 def run_cli(operation, arguments):
@@ -47,6 +58,18 @@ def run_cli(operation, arguments):
         return fail(operation, "response", "The bundled Ground News CLI returned an unreadable response.")
     if not isinstance(envelope, dict) or envelope.get("schema_version") != 1:
         return fail(operation, "response", "The Ground News CLI response version is unsupported.")
+    _hide_os_details(envelope.get("error"))
+    # The CLI also reports failed detail requests alongside successful reads.
+    data = envelope.get("data")
+    if isinstance(data, dict) and operation == "story":
+        _hide_os_details(data.get("expansionError"))
+    if isinstance(data, dict) and operation in ("feed", "blindspots"):
+        stories = data.get("stories")
+        for batch in stories.values() if isinstance(stories, dict) else (stories,):
+            if isinstance(batch, list):
+                for item in batch:
+                    if isinstance(item, dict):
+                        _hide_os_details(item.get("error"))
     return envelope
 
 
@@ -87,9 +110,15 @@ def read_policy(args):
 
 
 def cached_story(row, source_limit):
-    payload = json.loads(row["payload"])
-    event = payload.get("summary") if row["kind"] == "story" else payload.get("event")
-    if not isinstance(event, dict) or not isinstance(event.get("id"), str):
+    def valid(data):
+        if row["kind"] == "lookup" and data.get("status") not in (None, "event") and data.get("event") is None:
+            return True  # A publisher lookup without a matching story.
+        event = data.get("summary" if row["kind"] == "story" else "event")
+        return isinstance(event, dict) and isinstance(event.get("id"), str) and bool(event["id"])
+
+    payload = cache_module.cached_payload(row, valid)
+    event = payload.get("summary" if row["kind"] == "story" else "event")
+    if not event:
         return None
     story = cache_module.coverage(event, source_limit)
     if row["kind"] == "story":
@@ -101,23 +130,19 @@ def library(query, limit):
     """Return recent cached story and article snapshots without upstream reads."""
     cache = cache_module.Cache(cache_module.cache_path())
     tokens = query.casefold().split()
-    rows = [
-        *cache.browse(tokens, "story", limit * 3),
-        *cache.browse(tokens, "lookup", limit * 3),
-    ]
     entries = []
     seen = set()
-    for row in sorted(rows, key=lambda row: row["fetched_at"], reverse=True):
-        full = cache.get(row["key"])
-        if full is None:
+    for row in cache.story_rows(tokens):
+        try:
+            story = cached_story(row, 0)
+        except cache_module.GroundError:
             continue
-        story = cached_story(full, 0)
         if not story:
             continue
         if story["id"] in seen:
             continue
         seen.add(story["id"])
-        story["cache"] = cache_module.describe(full)
+        story["cache"] = cache_module.describe(row)
         entries.append(story)
         if len(entries) == limit:
             break
@@ -190,10 +215,12 @@ def execute(operation, args):
         else:
             raise ValueError("Unknown Ground News operation.")
         return run_cli(operation, options)
+    except cache_module.GroundError as exc:
+        return {"schema_version": 1, "command": operation, "reads": [], "error": exc.details}
     except ValueError as exc:
         return fail(operation, "invalid_input", str(exc))
     except (OSError, sqlite3.Error):
-        return fail(operation, "local_io", "Hermes could not open the shared Ground News cache.")
+        return fail(operation, "local_io", _IO_MESSAGES["local_io"])
 
 
 POLICY = {

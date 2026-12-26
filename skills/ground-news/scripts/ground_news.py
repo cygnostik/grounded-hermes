@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
-from ground_news_client import coverage, Cache, Client, GroundError, cache_path, describe, story_card
+from ground_news_client import coverage, Cache, Client, GroundError, cache_path, cached_payload, describe, story_card
 
 
 KINDS = (
@@ -93,12 +93,32 @@ def search(client, kind, query, limit):
     )
 
 
-def story_page_id(raw):
+def page_stream(raw):
+    """Reassemble the serialized component before matching fields split between chunks."""
+    html = raw.decode("utf-8", errors="replace")
+    decoder = json.JSONDecoder()
+    chunks = []
+    for marker in re.finditer(r"self\.__next_f\.push\(\s*", html):
+        try:
+            chunk, _ = decoder.raw_decode(html, marker.end())
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(chunk, list) and len(chunk) > 1 and chunk[0] == 1 and isinstance(chunk[1], str):
+            chunks.append(chunk[1])
+    return "".join(chunks)
+
+
+def story_page_id(raw, stream=None):
     # Ground's serialized article component names the cluster independently of its URL slug.
-    ids = set(re.findall(rb'\\"articleId\\":\\"([A-Za-z0-9][A-Za-z0-9_-]{0,119})\\"', raw))
+    if stream is None:
+        stream = page_stream(raw)
+    ids = set(re.findall(r'"articleId"\s*:\s*"([A-Za-z0-9][A-Za-z0-9_-]{0,119})"', stream))
+    if not ids:
+        ids = {value.decode("ascii") for value in re.findall(
+            rb'\\"articleId\\"\s*:\s*\\"([A-Za-z0-9][A-Za-z0-9_-]{0,119})\\"', raw)}
     if len(ids) != 1:
         raise GroundError("response", "Ground News did not identify the story in that link. Try its headline or story ID.")
-    return {"id": ids.pop().decode("ascii")}
+    return {"id": ids.pop()}
 
 
 def ground_story_slug(url):
@@ -136,20 +156,10 @@ def page_source_rows(data, decoder):
 
 
 def story_publisher_labels(raw):
-    page = story_page_id(raw)
+    stream = page_stream(raw)
+    page = story_page_id(raw, stream)
     articles = {}
-    decoder = json.JSONDecoder()
-    html = raw.decode("utf-8", errors="replace")
-    chunks = []
-    for marker in re.finditer(r"self\.__next_f\.push\(", html):
-        try:
-            chunk, _ = decoder.raw_decode(html, marker.end())
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(chunk, list) and len(chunk) > 1 and chunk[0] == 1 and isinstance(chunk[1], str):
-            chunks.append(chunk[1])
-
-    for source, wire_id in page_source_rows("".join(chunks), decoder):
+    for source, wire_id in page_source_rows(stream, json.JSONDecoder()):
         url = source.get("url")
         if not isinstance(url, str) or not url.startswith(("https://", "http://")):
             continue
@@ -163,22 +173,33 @@ def story_publisher_labels(raw):
             for owner in owners if isinstance(owner, dict)
             and (isinstance(owner.get("name"), str) or isinstance(owner.get("category"), str))
         ]
-        if not wire_id and paywall not in ("yes", "sometimes", "no") and info.get("factuality") not in (
-            "veryLow", "low", "mixed", "high", "veryHigh",
-        ) and not owners:
-            continue
+        # The same URL may have a rating in articleSources and its paywall or
+        # ownership fields in allSources. Preserve both without counting it twice.
         article = articles.setdefault(url, {
-            "url": url, "paywall": paywall, "title": source.get("title"), "date": source.get("date"),
-            "sourceInfo": {
-                **{key: info.get(key) for key in ("id", "name", "bias", "factuality")},
-                "owners": owners,
-            },
+            "url": url, "paywall": None, "title": None, "date": None,
+            "sourceInfo": {"id": None, "name": None, "bias": None, "factuality": None, "owners": []},
         })
+        if paywall in ("yes", "sometimes", "no") and article["paywall"] not in ("yes", "sometimes"):
+            article["paywall"] = paywall
+        for field in ("title", "date"):
+            if not article[field] and isinstance(source.get(field), str):
+                article[field] = source[field]
+        details = article["sourceInfo"]
+        for field in ("id", "name", "bias", "factuality"):
+            if not details[field] and isinstance(info.get(field), str):
+                details[field] = info[field]
+        if not details["owners"]:
+            details["owners"] = owners
         if wire_id and not article.get("wireStoryId"):
             article["wireStoryId"] = wire_id
         if source.get("isOriginatingWireSrc") is True:
             article["isOriginatingWireSrc"] = True
-    return {**page, "sources": list(articles.values())[:60]}
+    labeled = [
+        article for article in articles.values()
+        if article.get("wireStoryId") or article["paywall"] or article["sourceInfo"]["owners"]
+        or article["sourceInfo"]["factuality"] in ("veryLow", "low", "mixed", "high", "veryHigh")
+    ]
+    return {**page, "sources": labeled[:60]}
 
 
 def wire_report_summary(sources):
@@ -438,10 +459,20 @@ def run_read(client, args):
         return {**data, "event": coverage(event, args.sources_limit) if event else None}
     if args.command == "paywalls":
         slug = ground_story_slug(args.url)
-        page = client.read("story-publishers", slug, "/article/" + quote(slug, safe=""), has_id,
+
+        def matches(page):
+            if not has_id(page) or not is_list(page, "sources"):
+                return False
+            if page["id"] != args.story_id:
+                raise GroundError("no_match", "The Ground News page resolved to a different story.")
+            return all(isinstance(row, dict) and isinstance(row.get("url"), str)
+                       and isinstance(row.get("sourceInfo"), dict)
+                       and (not row.get("wireStoryId") or wire_story_id(row["wireStoryId"]))
+                       for row in page["sources"])
+
+        # Validate the identity before a refresh can replace the previous snapshot.
+        page = client.read("story-publishers", slug, "/article/" + quote(slug, safe=""), matches,
                            service="site", parse=story_publisher_labels)
-        if page["id"] != args.story_id:
-            raise GroundError("no_match", "The Ground News page resolved to a different story.")
         return {**page, **wire_report_summary(page["sources"])}
     if args.command == "story":
         return story(client, args)
@@ -467,7 +498,7 @@ def run_cache(cache, args):
         row = cache.get(args.key)
         if row is None:
             raise GroundError("cache_miss", "Unknown cache key.", cache_key=args.key)
-        payload = json.loads(row["payload"])
+        payload = cached_payload(row)
         entry = describe(row)
         if row["kind"] in {"story", "lookup"}:
             entry.update(story_card(row["kind"], payload))

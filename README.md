@@ -6,10 +6,6 @@ One channel calls it chaos. Flip over and it’s a rally. Open the story in Herm
 
 Ask the agent you already work with to find news you care about, show you the original reporting, and check where the facts come from. Compare Ground News’s publisher factuality ratings and ownership details, hide paywalled links, or see how many outlets ran the same wire report. When five outlets carry one report, your conversation can say exactly that.
 
-## Ground News on the web and your phone
-
-Grounded Hermes is an independent plugin. Its public story reader works without a subscription. Ground News offers paid features on its own site and apps, including expanded Blindspot and factuality tools on Premium and personal reading insights on Vantage. Annual offers can make a substantial difference. Compare the features you’ll use and the full annual checkout total before picking a plan. [Ground News](https://ground.news/) · [Plans and features](https://help.ground.news/en/articles/648513) · [Apple App Store](https://apps.apple.com/app/ground-news/id1324203419) · [Google Play](https://play.google.com/store/apps/details?id=com.checkitt)
-
 ## Try it
 
 **Hermes 0.23.4 or newer.** Install the plugin, enable **Grounded News** in Desktop, and open it from the sidebar. Paste a link or ID into **Open story**, then choose **Discuss in new chat** to bring the coverage into a draft. [Hermes setup](docs/hermes.md) · [Reader screenshot](docs/images/coverage-reader.png) · [Chat pane](docs/images/chat-pane.png)
@@ -26,7 +22,15 @@ cd grounded-hermes
 python3 skills/ground-news/scripts/ground_news.py search story "lunar exploration" --limit 3
 ```
 
+Find the original story on [Ground News](https://ground.news/) or in the [iPhone](https://apps.apple.com/app/ground-news/id1324203419) and [Android](https://play.google.com/store/apps/details?id=com.checkitt) apps. Grounded Hermes is an independent plugin.
+
+## Changes in 0.1.1
+
+Saved stories stay readable when another entry is damaged. Failed refreshes preserve the previous snapshot. The reader combines publisher labels across repeated article links and waits for an empty composer in the focused profile before adding a draft.
+
 ## How it works
+
+**Saved stories are shared by default.** Hermes profiles running under the same operating system account on a gateway can see each other’s saved stories and publisher URLs. To keep libraries separate, [configure a different cache directory for each gateway process](docs/hermes.md#cache-sharing).
 
 Hermes runs the bundled Python CLI. On a cache miss or refresh, the CLI sends the requested search, story ID, or publisher URL to Ground News and stores the result in a local SQLite cache on the machine running the request. The reader also uses public Ground News story pages for wire groups and publisher details. Opening a publisher link connects to that publisher in the browser or a sandboxed Hermes reader. Bias percentages count only outlets Ground has rated.
 

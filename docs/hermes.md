@@ -17,10 +17,17 @@ Use a Hermes Agent and Desktop build with unified plugin packages, scoped REST, 
 
 For a remote gateway, install and enable the Agent package on the remote profile. In Desktop's **Install from Git** dialog, install the Desktop contribution on the machine running the app. The reader uses the cache on the connected gateway.
 
-The default cache is `~/.cache/ground-news`, or `$XDG_CACHE_HOME/ground-news` if set. To share a different cache, set `GROUND_NEWS_CACHE_DIR` to the same directory in both the gateway's process environment and the CLI shell. A Desktop app connected to a different machine reads that machine's cache. Opening the pane reads the cache only. Ground News receives a search, story ID, or publisher URL when an on-demand read misses the cache or an explicit refresh is requested. Opening an article loads the publisher's page in a sandbox when the Desktop SDK supports it. [CLI behavior and upstream terms](../skills/ground-news/references/cli.md) · [Hermes frame SDK](https://hermes-agent.nousresearch.com/docs/developer-guide/desktop-plugin-sdk#embedding-external-content)
+## Cache sharing
+
+Desktop keeps recent results in memory separately for each connection and profile. On disk, profiles running under the same operating system account on a gateway share `~/.cache/ground-news` by default, or `$XDG_CACHE_HOME/ground-news` if set. Anyone using those profiles can see the same saved stories and publisher URLs.
+
+For separate libraries, run each profile’s gateway with a different `GROUND_NEWS_CACHE_DIR` and restart it. The setting applies to the entire process. Set the same directory in a CLI shell to share that gateway’s library. For a cache error, run the CLI locally to see the underlying system message. Hermes omits local paths from these errors.
+
+Opening the pane reads the cache only. Ground News receives a search, story ID, or publisher URL when an on-demand read misses the cache or an explicit refresh is requested. Opening an article loads the publisher's page in a sandbox when the Desktop SDK supports it. [CLI behavior and upstream terms](../skills/ground-news/references/cli.md) · [Hermes frame SDK](https://hermes-agent.nousresearch.com/docs/developer-guide/desktop-plugin-sdk#embedding-external-content)
 
 ## Read and compare
 
+- **Saved stories** displays the newest usable snapshot for each story. Duplicate matches, unmatched publisher links and unreadable responses do not count toward the list limit. Use **Refresh coverage** to replace a saved story with updated coverage.
 - Use **Open story** in the reader or right pane. Paste a Ground News link, publisher article link, or story ID and press Enter to open coverage directly.
 - Search **Stories** or **Topics & publishers**. Select an interest to open its feed. Recent searches and feeds reuse their existing results while Desktop is open. Use **Refresh results** to request a new snapshot.
 - In the mini pane, enter a headline and press **Search news**. Open a story and click a publisher headline to read it in Hermes. Use **Previous** and **Next** to move between publishers covering the same story. **Open in browser** is available for sites that restrict embedding or require a sign-in.
@@ -29,7 +36,7 @@ The default cache is `~/.cache/ground-news`, or `$XDG_CACHE_HOME/ground-news` if
 - **Ownership** shows the breakdown, lists the owners Ground names for each outlet, and filters by ownership category. One outlet can appear under several categories.
 - **Wire reports** shows reports Ground groups across two or more listed outlets. Each group gives separate outlet and article counts and links to the copies. **Hide paywalls** hides matching links without reducing the group totals. Articles outside these groups may still be syndicated.
 - **Hide paywalls** applies across stories in Hermes. It uses public Ground News story-page labels to hide links marked paywalled or sometimes paywalled. Unlabeled links stay visible. The same filter applies to **Previous** and **Next** in the article reader.
-- Use **Discuss in new chat** to switch to a fresh Hermes composer with the story ID, a coverage snapshot, and a comparison prompt. The draft is ready for review and manual submission. If the new composer already contains a draft, **Copy chat prompt** in the full view lets you keep it and paste the story where you choose.
+- Use **Discuss in new chat** to open a fresh composer in the focused Hermes profile. Once the composer is ready, the reader adds the story ID, a coverage snapshot, and a comparison prompt for review and manual submission. If the composer already contains a draft, **Copy chat prompt** in the full view lets you keep it and paste the story where you choose.
 
 ## Agent tools
 
@@ -63,4 +70,4 @@ In Desktop, search for a headline, open a result, and check that it appears in *
 
 The catalog requires a publicly cloneable HTTPS repository. For a Grounded Hermes release, the owner or a major contributor submits `plugin-catalog/grounded-hermes.yaml` to `NousResearch/hermes-agent` with the full 40-character commit SHA, the tools above, and a tested Hermes version floor matching the manifest. Use `Grounded Hermes` as the display title, `community` as the tier, and `desktop` as the category. Run `hermes plugins validate . --install-deps` on the release checkout. Include UI screenshots and disclose requests to Ground, local cache access, and the bundled CLI subprocess in the PR. A maintainer’s merge creates the listing. [Submission guide](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/catalog-submission)
 
-Use [Please Stand By](images/please-stand-by.jpg) for the catalog’s `image` field (1200 × 600). Put the [coverage reader](images/coverage-reader.png) and [chat pane](images/chat-pane.png) in `screenshots`, which accepts up to six images. Use HTTPS GitHub-hosted image URLs pinned to the release SHA. The Marketplace also renders the README from that commit, including its *Evening Spin* header. [Catalog entry schema](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/README.md#entry-schema)
+Use [Please Stand By](images/please-stand-by.webp) for the catalog’s `image` field (1200 × 600). Put the [coverage reader](images/coverage-reader.png) and [chat pane](images/chat-pane.png) in `screenshots`, which accepts up to six images. Use HTTPS GitHub-hosted image URLs pinned to the release SHA. The Marketplace also renders the README from that commit, including its *Evening Spin* header. [Catalog entry schema](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/README.md#entry-schema)

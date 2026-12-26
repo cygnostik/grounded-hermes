@@ -119,17 +119,33 @@ const css = `
 }
 `
 
-function readScope() {
-  return JSON.stringify([host.state.connectionId.get(), host.state.profile.get()])
+// Scoped REST follows the focused owner, which can be on another gateway.
+// An absent owner atom is the legacy SDK. A present but unresolved atom must wait.
+function focusedOwner(target) {
+  const store = target.state?.focusedSessionOwner
+  if (!store) return undefined
+  const owner = store.get()
+  if (typeof owner?.connectionId !== 'string' || !owner.connectionId.trim()
+    || typeof owner.profile !== 'string' || !owner.profile.trim()) return null
+  return owner
 }
 
-function subscribeScope(listener) {
-  const stopConnection = host.state.connectionId.subscribe(listener)
-  const stopProfile = host.state.profile.subscribe(listener)
-  return () => { stopConnection(); stopProfile() }
+function readScope(target = host) {
+  const owner = focusedOwner(target)
+  if (owner === null) return null
+  return JSON.stringify(owner
+    ? [owner.connectionId, owner.profile]
+    : [target.state?.connectionId?.get(), target.state?.profile?.get()])
 }
 
-function makeReader(ctx) {
+function subscribeScope(listener, target = host) {
+  const state = target.state
+  const stores = state?.focusedSessionOwner ? [state.focusedSessionOwner] : [state?.connectionId, state?.profile]
+  const stops = stores.map(store => store?.subscribe?.(listener))
+  return () => stops.forEach(stop => stop?.())
+}
+
+function makeReader(ctx, target = host) {
   const values = new Map()
   const pending = new Map()
   const listeners = new Set()
@@ -140,9 +156,23 @@ function makeReader(ctx) {
   let hidePaywalled = ctx.storage?.get('hidePaywalled', false) === true
   let revision = 0
   let active = true
+  let currentScope = readScope(target)
+  let generation = 0
+  const stopScope = subscribeScope(() => {
+    const next = readScope(target)
+    if (next === currentScope) return
+    currentScope = next
+    generation += 1
+    pending.clear()
+  }, target)
+  const guard = scope => {
+    const started = generation
+    return () => active && started === generation && scope !== null && (!target.state || readScope(target) === scope)
+  }
 
-  ctx.onDispose(() => { active = false; listeners.clear(); selectionListeners.clear(); preferenceListeners.clear() })
+  ctx.onDispose(() => { active = false; stopScope(); listeners.clear(); selectionListeners.clear(); preferenceListeners.clear() })
   return {
+    guard,
     subscribe(listener) {
       listeners.add(listener)
       return () => listeners.delete(listener)
@@ -172,6 +202,16 @@ function makeReader(ctx) {
     rememberPage(scope, page) { pages.set(scope, page) },
     isActive: () => active,
     load(scope, operation, args, refresh = false) {
+      const current = guard(scope)
+      if (!current()) return Promise.reject(new Error('The focused agent changed.'))
+      // A snapshot opened from the library requests its first refresh through
+      // args. It must replace the regular story entry and never be memoized as
+      // a separate, permanently "fresh" request.
+      if (args.policy === 'refresh') {
+        const { policy, ...request } = args
+        args = request
+        refresh = true
+      }
       const key = JSON.stringify([scope, operation, args])
       const flight = JSON.stringify([key, refresh])
       const local = ['cache', 'snapshot'].includes(operation)
@@ -181,6 +221,7 @@ function makeReader(ctx) {
       const body = refresh && !local ? { ...args, policy: 'refresh' } : args
       const request = ctx.rest(`/read/${operation}`, { method: 'POST', body, timeoutMs: 59000 })
         .then(result => {
+          if (!current()) throw new Error('The focused agent changed.')
           if (result?.schema_version !== 1 || (!result.data && !result.error)) {
             throw new Error('Hermes returned an unexpected Ground News response.')
           }
@@ -195,7 +236,7 @@ function makeReader(ctx) {
           }
           return result
         })
-        .finally(() => pending.delete(flight))
+        .finally(() => { if (pending.get(flight) === request) pending.delete(flight) })
       pending.set(flight, request)
       return request
     },
@@ -206,9 +247,12 @@ function useRead(reader, scope, operation, args, revision = 0) {
   const signature = JSON.stringify([scope, operation, args])
   const [state, setState] = useState({ signature, pending: false })
   const [update, setUpdate] = useState(null)
-  const refresh = update?.signature === signature && update.revision === revision
+  const consumed = useRef(null)
   useEffect(() => {
     if (!operation) return
+    // Revisiting a topic must not replay its last explicit refresh.
+    const refresh = update !== consumed.current && update?.signature === signature && update.revision === revision
+    consumed.current = update
     let current = true
     setState(previous => ({
       signature, pending: true,
@@ -305,10 +349,15 @@ function Notices({ state, loading }) {
   )
 }
 
+function searchItems(data) {
+  const results = data?.searchResults
+  return Array.isArray(results) ? results.filter(item => typeof item?.id === 'string' && STORY_ID.test(item.id)) : []
+}
+
 function StoryList({ items, onSelect }) {
   return h('ul', { className: 'gn-list' }, items.map((item, index) => h('li', { key: `${item.id}-${index}` },
     h('button', { type: 'button', className: 'gn-row', onClick: () => onSelect(item) },
-      h('strong', null, textOnly(item.title || item.name) || item.id),
+      h('strong', null, textOnly(item.title || item.generatedHeadline || item.name) || item.id),
       h('span', { className: 'gn-meta' },
         [item.type === 'interest' ? textOnly(item.subType) : '',
           plural(item.sourceCount, 'source'), day(item.start), snapshotLabel(item.cache)].filter(Boolean).join(' · ')),
@@ -388,11 +437,15 @@ function publisherArticles(story, labeledSources = []) {
     if (article.href && !articles.has(article.href)) articles.set(article.href, article)
   }
   for (const source of labeledSources) {
+    if (!source || typeof source !== 'object') continue
     const article = originalSource(source)
     if (!article.href) continue
     const existing = articles.get(article.href)
     articles.set(article.href, existing ? {
-      ...existing, title: existing.title || article.title, paywall: article.paywall ?? existing.paywall,
+      ...existing, title: existing.title || article.title, date: existing.date || article.date,
+      name: existing.name === new URL(article.href).hostname ? article.name : existing.name,
+      bias: existing.bias === 'Unrated' ? article.bias : existing.bias,
+      paywall: article.paywall ?? existing.paywall,
       factuality: article.factuality || existing.factuality,
       owners: article.owners.length ? article.owners : existing.owners,
       wireOrigin: article.wireOrigin || existing.wireOrigin,
@@ -567,15 +620,26 @@ function promptFor(story) {
 
 async function preloadChat(target, story, isCurrent, pause = ms => new Promise(resolve => setTimeout(resolve, ms))) {
   const text = promptFor(story)
-  if (await target.composer.getDraft('new')) return 'existing'
   if (!isCurrent()) return 'cancelled'
-  target.newChat()
+  const owner = focusedOwner(target)
+  if (owner === null) return 'unavailable'
+  const scope = readScope(target)
+  const current = () => isCurrent() && readScope(target) === scope
+  const route = owner ? {
+    connectionId: owner.connectionId, mode: owner.connectionId === 'local' ? 'local' : 'remote',
+    profile: owner.profile, targetProfile: owner.profile,
+  } : target.state?.profile?.get()
+  const previous = await target.composer.getDraft('new')
+  if (!current()) return 'cancelled'
+  if (previous) return 'existing'
+  await target.newChat(route)
   for (let attempt = 0; attempt < 12; attempt += 1) {
-    if (!isCurrent()) return 'cancelled'
+    if (!current()) return 'cancelled'
     const draft = await target.composer.getDraft('new')
-    if (!isCurrent()) return 'cancelled'
+    if (!current()) return 'cancelled'
     if (draft) return 'existing'
     if (draft === '' && await target.composer.setDraft('new', text)) {
+      if (!current()) return 'cancelled'
       target.composer.focus?.('new')
       return 'ready'
     }
@@ -595,7 +659,7 @@ function ChatActions({ ctx, story, reader, scope, compact }) {
       if (reader.chatPending) return
       reader.chatPending = true
       try {
-        const result = await preloadChat(host, story, () => reader.isActive() && readScope() === scope)
+        const result = await preloadChat(host, story, reader.guard(scope))
         if (result === 'existing') host.notify({ kind: 'info', message: 'A new-chat draft already has text. Use Copy chat prompt in Grounded News to keep both.' })
         if (result === 'unavailable') host.notify({ kind: 'error', message: 'The new chat composer did not become ready. Return to Grounded News to copy the prompt.' })
       } finally { reader.chatPending = false }
@@ -738,7 +802,7 @@ function MiniPane({ ctx, reader, scope }) {
   const data = result.value?.data
   const direct = operation === 'story' || operation === 'lookup'
   const target = selected || openedStory(result, operation)
-  const items = operation === 'search' ? data?.searchResults : data?.entries
+  const items = operation === 'search' ? searchItems(data) : data?.entries
   const resultTitle = operation === 'search' ? `Results for “${request.args.query}”`
     : direct ? 'Open story' : 'Saved stories'
 
@@ -818,7 +882,7 @@ function ResultList({ request, result, onStory, onFeed }) {
   const interests = request.operation === 'search' && request.args.kind === 'interest'
   const items = request.operation === 'cache' ? data?.entries
     : request.operation === 'feed' ? feedItems(data)
-      : data?.searchResults
+      : searchItems(data)
   if (request.operation === 'lookup') {
     return data && !result.pending && !result.error &&
       h('p', { className: 'gn-alert', role: 'status' }, 'No Ground News match for this article. Try searching for its headline.')
@@ -942,6 +1006,9 @@ function NewsPage({ ctx, reader, scope }) {
 
 function View({ ctx, reader, mini }) {
   const scope = useSyncExternalStore(subscribeScope, readScope)
+  if (scope === null) return h(Surface, { compact: mini },
+    h(Header, { compact: mini }),
+    h('p', { role: 'status' }, 'Select an agent to open Grounded News.'))
   return h(mini ? MiniPane : NewsPage, { key: scope, ctx, reader, scope })
 }
 

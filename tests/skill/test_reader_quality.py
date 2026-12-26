@@ -69,6 +69,28 @@ class ReaderQualityTests(unittest.TestCase):
             db.execute("DROP TABLE story_cards")
         self.assert_readable_cards()
 
+    def test_unreadable_card_metadata_falls_back_to_the_saved_response(self):
+        with closing(sqlite3.connect(self.cache.path)) as db, db:
+            db.execute("UPDATE story_cards SET metadata = '{' WHERE key LIKE 'story:%'")
+            db.execute("UPDATE story_cards SET metadata = ? WHERE key LIKE 'lookup:%'",
+                       (json.dumps({"key": "bad", "title": ["damaged"]}),))
+        self.assert_readable_cards()
+
+    def test_unreadable_legacy_response_keeps_its_key_and_does_not_fetch(self):
+        with closing(sqlite3.connect(self.cache.path)) as db, db:
+            db.execute("DROP TABLE story_cards")
+            db.execute("UPDATE responses SET payload = '{' WHERE kind = 'story'")
+        page = self.cli("cache", "list")["entries"]
+        self.assertEqual(len(page), 2)
+        entry = next(row for row in page if row["kind"] == "story")
+        self.assertTrue(entry["key"].startswith("story:"))
+        self.assertNotIn("title", entry)
+        client = Client(self.cache, timeout=2)
+        with patch.object(client, "fetch", side_effect=AssertionError("unexpected network read")):
+            with self.assertRaises(ground_news.GroundError) as error:
+                ground_news.read_story(client, self.event["id"], 0)
+        self.assertEqual(error.exception.details["kind"], "cache_invalid")
+
     def test_refreshed_lookup_without_match(self):
         client = Client(self.cache, timeout=2, refresh=True)
         with patch.object(client, "fetch", return_value={"status": "not_news"}):

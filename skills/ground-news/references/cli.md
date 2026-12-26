@@ -54,6 +54,8 @@ The per-user SQLite cache lives under `$XDG_CACHE_HOME/ground-news`, defaulting 
 
 Cache list, search and show expose `story_id` and an available `title` for story records and matching publisher lookups. The existing `label` retains the requested story ID or publisher URL.
 
+If a saved response is unreadable, the CLI reports `cache_invalid` without contacting Ground News. Repeat the original read with `--refresh` to replace it. A failed refresh leaves the old entry in place, including when a publisher labels page resolves to a different story ID.
+
 The cache stores response data and lookup URLs locally. Send public publisher article URLs to lookup, since Ground's extension endpoint receives the supplied URL. Use a cache directory accessible only to readers who should see those queries and results.
 
 An exclusive lock per cache directory limits concurrent requests to one. Requests start at least 0.6 seconds apart. The default socket and lock wait timeouts are 12 seconds and can be adjusted with `--timeout`. HTTP 429, 502, 503, and 504 may get one retry. A `Retry-After` delay up to four seconds can be waited out in the call. Longer cooldowns persist across invocations using the same cache, and fresh reads return the remaining wait without making a request. The CLI has no scheduled refresh, background collection, or bulk ingestion path.

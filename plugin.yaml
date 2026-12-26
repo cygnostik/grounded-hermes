@@ -1,6 +1,6 @@
 name: grounded-hermes
-version: 0.1.0
-description: Compare news coverage in Hermes. See bias, blind spots, publisher ratings, and shared wire reports.
+version: 0.1.1
+description: "Same story, different headlines. Compare the angles side by side."
 requires_hermes: ">=0.23.4"
 provides_tools:
   - ground_news_search

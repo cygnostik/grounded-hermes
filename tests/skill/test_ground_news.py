@@ -269,6 +269,42 @@ class GroundNewsCLI(unittest.TestCase):
         self.assertIs(rows[0]["isOriginatingWireSrc"], True)
         self.assertNotIn("isOriginatingWireSrc", rows[1])
 
+    def test_publisher_rows_combine_labels_and_wire_details_across_chunks(self):
+        url = "https://example.org/mission"
+        page = {
+            "articleId": STORY["id"],
+            "articleSources": [{"url": url, "sourceInfo": {"id": "outlet", "factuality": "high"}}],
+            "allSources": [{
+                "url": url, "paywall": "sometimes", "wireStoryId": "wire-1", "title": "Launch",
+                "sourceInfo": {"name": "Publisher", "owners": [{"name": "Parent", "category": "corporation"}]},
+            }],
+        }
+        flight = json.dumps(page)
+        split = flight.index(STORY["id"]) + 3
+        html = "".join(
+            f"<script>self.__next_f.push({json.dumps([1, part])})</script>"
+            for part in (flight[:split], flight[split:])
+        ).encode()
+        self.server.overrides[STORY_PAGE] = [(200, {"Content-Type": "text/html"}, html, 0)]
+        row, = self.run_cli("paywalls", f"https://ground.news{STORY_PAGE}", STORY["id"])["data"]["sources"]
+        self.assertEqual((row["paywall"], row["title"], row["wireStoryId"]), ("sometimes", "Launch", "wire-1"))
+        self.assertEqual(row["sourceInfo"], {
+            "id": "outlet", "name": "Publisher", "bias": None, "factuality": "high",
+            "owners": [{"name": "Parent", "category": "corporation"}],
+        })
+
+    def test_failed_publisher_refresh_keeps_the_previous_story_labels(self):
+        args = ("paywalls", f"https://ground.news{STORY_PAGE}", STORY["id"])
+        before = self.run_cli(*args)
+        wrong = json.dumps({"articleId": "different", "articleSources": []}, separators=(",", ":"))
+        html = f"<script>self.__next_f.push({json.dumps([1, wrong])})</script>".encode()
+        self.server.overrides[STORY_PAGE] = [(200, {"Content-Type": "text/html"}, html, 0)]
+        error = self.run_cli(*args, "--refresh", code=1)["error"]
+        self.assertEqual(error["kind"], "no_match")
+        replay = self.run_cli(*args, "--cache-only")
+        self.assertEqual(replay["data"], before["data"])
+        self.assertEqual(replay["reads"][0]["fetched_at"], before["reads"][0]["fetched_at"])
+
     def test_feed_trending_editions_and_blindspot_details(self):
         feed = self.run_cli("feed", "feed-id", "--limit", "2", "--details", "2")["data"]
         self.assertEqual(feed["interestId"], "feed-id")
@@ -305,17 +341,18 @@ class GroundNewsCLI(unittest.TestCase):
         self.server.overrides[SUMMARY] = [
             (200, {}, {"summary": changed}, 0), (200, {}, b"{", 0),
             (200, {}, {"summary": {"id": "wrong-id"}}, 0),
+            (200, {}, b'{"summary":{"id":"story-artemis","sourceCount":1e9999}}', 0),
         ]
         refreshed = self.run_cli("story", STORY["id"], "--refresh")
         self.assertEqual(refreshed["data"]["title"], changed["title"])
         self.assertEqual(refreshed["reads"][0]["origin"], "network")
-        for _ in range(2):
+        for _ in range(3):
             error = self.run_cli("story", STORY["id"], "--refresh", code=1)["error"]
             self.assertEqual(error["kind"], "response")
             self.assertEqual(error["cached_at"], refreshed["reads"][0]["fetched_at"])
         repeat = self.run_cli("story", STORY["id"], "--cache-only")
         self.assertEqual(repeat["data"]["title"], changed["title"])
-        self.assertEqual(len(self.server.calls), 4)
+        self.assertEqual(len(self.server.calls), 5)
 
     def test_retry_after_and_shared_cooldown(self):
         self.server.overrides[EDITIONS] = [(429, {"Retry-After": "0"}, {}, 0)]

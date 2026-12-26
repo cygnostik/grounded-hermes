@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import socket
 import sqlite3
@@ -101,13 +102,51 @@ CREATE TABLE IF NOT EXISTS story_cards (
 
 def story_card(kind, data):
     event = data.get("summary" if kind == "story" else "event")
-    if not isinstance(event, dict) or not event.get("id"):
+    if not isinstance(event, dict) or not isinstance(event.get("id"), str) or not event["id"]:
         return {}
     card = {"story_id": event["id"]}
     title = event.get("generatedHeadline") or event.get("title")
     if isinstance(title, str) and title.strip():
         card["title"] = title
     return card
+
+
+def finite_float(value):
+    # JSON permits exponents that overflow a float and break later JSON output.
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Invalid JSON number")
+    return number
+
+
+def load_json(raw):
+    return json.loads(raw, parse_constant=finite_float, parse_float=finite_float)
+
+
+def cached_payload(row, check=None):
+    """Validate old or damaged entries without silently making a fresh request."""
+    try:
+        data = load_json(row["payload"])
+    except (TypeError, ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict) or (check is not None and not check(data)):
+        raise GroundError("cache_invalid", "This saved response is unreadable. Refresh it to try again.",
+                          cache_key=row["key"])
+    return data
+
+
+def cached_card(row):
+    try:
+        card = load_json(row["metadata"]) if row["metadata"] is not None else None
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if card == {} and row["kind"] == "lookup":
+        return card
+    if (isinstance(card, dict) and card.keys() <= {"story_id", "title"}
+            and isinstance(card.get("story_id"), str) and card["story_id"]
+            and isinstance(card.get("title", ""), str)):
+        return card
+    return None
 
 
 class Cache:
@@ -144,29 +183,46 @@ class Cache:
                 )
         return fetched
 
-    def browse(self, query, kind, limit):
+    @staticmethod
+    def _cards(db, query, kind, limit, *, stories_only=False):
         clauses = ["instr(searchable, ?) > 0" for _ in query]
         params = list(query)
+        if stories_only:
+            clauses.append("r.kind IN ('story', 'lookup')")
         if kind:
             clauses.append("kind = ?")
             params.append(kind)
         where = " AND ".join(clauses) if clauses else "1"
+        return db.execute(
+            f"SELECT r.key, r.kind, r.label, r.fetched, c.metadata FROM responses r "
+            f"LEFT JOIN story_cards c ON c.key = r.key AND c.fetched = r.fetched "
+            f"WHERE {where} ORDER BY r.fetched DESC, r.key LIMIT ?", (*params, limit)
+        )
+
+    def story_rows(self, query):
+        """Stream newest matches, letting the caller count only distinct, usable stories."""
+        with closing(self.connect()) as db:
+            for row in self._cards(db, query, None, -1, stories_only=True):
+                if row["kind"] == "lookup" and row["metadata"] == "{}":
+                    continue  # A known article lookup miss.
+                yield db.execute("SELECT * FROM responses WHERE key = ?", (row["key"],)).fetchone()
+
+    def browse(self, query, kind, limit):
         with closing(self.connect()) as db:
             # Only selected legacy records need a payload read. New cards are small
             # and the timestamp also handles another client refreshing an old row.
-            rows = db.execute(
-                f"SELECT r.key, r.kind, r.label, r.fetched, c.metadata FROM responses r "
-                f"LEFT JOIN story_cards c ON c.key = r.key AND c.fetched = r.fetched "
-                f"WHERE {where} ORDER BY r.fetched DESC, r.key LIMIT ?", (*params, limit)
-            )
             entries = []
-            for row in rows:
+            for row in self._cards(db, query, kind, limit):
                 entry = describe(row)
-                if row["metadata"] is not None:
-                    entry.update(json.loads(row["metadata"]))
-                elif row["kind"] in {"story", "lookup"}:
-                    saved = db.execute("SELECT payload FROM responses WHERE key = ?", (row["key"],)).fetchone()
-                    entry.update(story_card(row["kind"], json.loads(saved["payload"])))
+                if row["kind"] in {"story", "lookup"}:
+                    card = cached_card(row)
+                    if card is None:
+                        saved = db.execute("SELECT key, payload FROM responses WHERE key = ?", (row["key"],)).fetchone()
+                        try:
+                            card = story_card(row["kind"], cached_payload(saved))
+                        except GroundError:
+                            card = {}  # Keep the key available for inspection or refresh.
+                    entry.update(card)
                 entries.append(entry)
             return entries
 
@@ -244,7 +300,7 @@ class Client:
             return self.responses[key]
         row = self.cache.get(key)
         if row and (not self.refresh or row["fetched"] >= self.started):
-            return self.cached(row, url)
+            return self.cached(row, url, check)
         if self.cache_only:
             raise GroundError("cache_miss", f"No cached response for {label}.", cache_key=key)
 
@@ -252,7 +308,7 @@ class Client:
             with self.cache.network_slot(self.timeout):
                 row = self.cache.get(key)
                 if row and (not self.refresh or row["fetched"] >= self.started):
-                    return self.cached(row, url)
+                    return self.cached(row, url, check)
                 if parse is None:
                     payload = self.fetch(url, request_body)
                 else:
@@ -267,10 +323,10 @@ class Client:
             raise
         return self.record(key, kind, label, fetched, "network", url, payload)
 
-    def cached(self, row, url):
+    def cached(self, row, url, check):
         return self.record(
             row["key"], row["kind"], row["label"], row["fetched"],
-            "cache", url, json.loads(row["payload"]),
+            "cache", url, cached_payload(row, check),
         )
 
     def record(self, key, kind, label, fetched, origin, url, payload):
@@ -323,10 +379,6 @@ class Client:
             if parse:
                 return parse(raw)
             try:
-                return json.loads(raw, parse_constant=reject_constant)
+                return load_json(raw)
             except (ValueError, RecursionError) as exc:
                 raise GroundError("response", "Ground News returned invalid JSON.") from exc
-
-
-def reject_constant(value):
-    raise ValueError(f"Invalid JSON constant: {value}")
